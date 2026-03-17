@@ -74,30 +74,15 @@ services:
     environment:
       RABBITMQ_DEFAULT_USER: admin
       RABBITMQ_DEFAULT_PASS: admin
+    volumes:
+      - ./infra/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./infra/rabbitmq-definitions.json:/etc/rabbitmq/definitions.json:ro
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "ping"]
       interval: 10s
       timeout: 10s
       retries: 10
       start_period: 30s
-
-  rabbitmq-init:
-    image: rabbitmq:3.13-management
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    entrypoint: >
-      sh -c "
-      rabbitmqadmin -H rabbitmq -u admin -p admin declare exchange name=rideshare type=topic durable=true &&
-      rabbitmqadmin -H rabbitmq -u admin -p admin declare queue name=payment.charge durable=true arguments='{\"x-dead-letter-exchange\":\"rideshare\",\"x-dead-letter-routing-key\":\"payment.charge.dlq\",\"x-message-ttl\":30000}' &&
-      rabbitmqadmin -H rabbitmq -u admin -p admin declare queue name=payment.charge.dlq durable=true &&
-      rabbitmqadmin -H rabbitmq -u admin -p admin declare queue name=notifications.push durable=true &&
-      rabbitmqadmin -H rabbitmq -u admin -p admin declare queue name=notifications.sms durable=true &&
-      rabbitmqadmin -H rabbitmq -u admin -p admin declare binding source=rideshare destination=payment.charge routing_key=payment.charge &&
-      rabbitmqadmin -H rabbitmq -u admin -p admin declare binding source=rideshare destination=payment.charge.dlq routing_key=payment.charge.dlq &&
-      rabbitmqadmin -H rabbitmq -u admin -p admin declare binding source=rideshare destination=notifications.push routing_key=notifications.push &&
-      rabbitmqadmin -H rabbitmq -u admin -p admin declare binding source=rideshare destination=notifications.sms routing_key=notifications.sms
-      "
 
   prometheus:
     image: prom/prometheus:v2.51.0
@@ -214,8 +199,8 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-      rabbitmq-init:
-        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
     deploy:
       resources:
         limits:
@@ -266,8 +251,8 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-      rabbitmq-init:
-        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
     deploy:
       resources:
         limits:

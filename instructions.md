@@ -6,8 +6,7 @@ This is a **learning project** to explore message queue patterns in a realistic 
 system. The goal is not production-grade code, but a runnable system where you can observe
 messages flowing between services, see dashboards, and experiment with failure modes.
 
-Deploy target: **Docker Compose** (primary), with optional k3s/Kubernetes manifests as a
-stretch goal. Everything should run on a single machine with ~8GB RAM.
+Deploy target: **Docker Compose**. Everything should run on a single machine with ~8GB RAM.
 
 ---
 

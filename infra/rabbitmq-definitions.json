@@ -1,0 +1,19 @@
+{
+  "rabbit_version": "3.13.0",
+  "exchanges": [
+    {"name": "rideshare", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "arguments": {}}
+  ],
+  "queues": [
+    {"name": "payment.charge", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-dead-letter-exchange": "rideshare", "x-dead-letter-routing-key": "payment.charge.dlq", "x-message-ttl": 30000}},
+    {"name": "payment.charge.dlq", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+    {"name": "notifications.push", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+    {"name": "notifications.sms", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}}
+  ],
+  "bindings": [
+    {"source": "rideshare", "vhost": "/", "destination": "payment.charge", "destination_type": "queue", "routing_key": "payment.charge", "arguments": {}},
+    {"source": "rideshare", "vhost": "/", "destination": "payment.charge.dlq", "destination_type": "queue", "routing_key": "payment.charge.dlq", "arguments": {}},
+    {"source": "rideshare", "vhost": "/", "destination": "notifications.push", "destination_type": "queue", "routing_key": "notifications.push", "arguments": {}},
+    {"source": "rideshare", "vhost": "/", "destination": "notifications.sms", "destination_type": "queue", "routing_key": "notifications.sms", "arguments": {}}
+  ],
+  "policies": []
+}

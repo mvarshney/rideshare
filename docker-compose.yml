@@ -1,0 +1,331 @@
+version: "3.9"
+
+services:
+  # ── Infrastructure ──────────────────────────────────────────────────────────
+
+  nats:
+    image: nats:2.10-alpine
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    command: ["-m", "8222"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8222/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: >-
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists
+      --topic trip-events --partitions 6 --replication-factor 1
+      --config retention.ms=3600000 &&
+      echo "Topics created successfully" &&
+      kafka-topics --bootstrap-server kafka:9092 --list
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: rideshare
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+      - "15692:15692"
+    environment:
+      RABBITMQ_DEFAULT_USER: admin
+      RABBITMQ_DEFAULT_PASS: admin
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  rabbitmq-init:
+    image: rabbitmq:3.13-management
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    entrypoint: >
+      sh -c "
+      rabbitmqadmin -H rabbitmq -u admin -p admin declare exchange name=rideshare type=topic durable=true &&
+      rabbitmqadmin -H rabbitmq -u admin -p admin declare queue name=payment.charge durable=true arguments='{\"x-dead-letter-exchange\":\"rideshare\",\"x-dead-letter-routing-key\":\"payment.charge.dlq\",\"x-message-ttl\":30000}' &&
+      rabbitmqadmin -H rabbitmq -u admin -p admin declare queue name=payment.charge.dlq durable=true &&
+      rabbitmqadmin -H rabbitmq -u admin -p admin declare queue name=notifications.push durable=true &&
+      rabbitmqadmin -H rabbitmq -u admin -p admin declare queue name=notifications.sms durable=true &&
+      rabbitmqadmin -H rabbitmq -u admin -p admin declare binding source=rideshare destination=payment.charge routing_key=payment.charge &&
+      rabbitmqadmin -H rabbitmq -u admin -p admin declare binding source=rideshare destination=payment.charge.dlq routing_key=payment.charge.dlq &&
+      rabbitmqadmin -H rabbitmq -u admin -p admin declare binding source=rideshare destination=notifications.push routing_key=notifications.push &&
+      rabbitmqadmin -H rabbitmq -u admin -p admin declare binding source=rideshare destination=notifications.sms routing_key=notifications.sms
+      "
+
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.console.libraries=/usr/share/prometheus/console_libraries"
+      - "--web.console.templates=/usr/share/prometheus/consoles"
+
+  grafana:
+    image: grafana/grafana:10.4.2
+    ports:
+      - "3000:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+    depends_on:
+      - prometheus
+
+  # ── Python Services ─────────────────────────────────────────────────────────
+
+  location:
+    build:
+      context: ./services
+      dockerfile: location/Dockerfile
+    ports:
+      - "8001:8000"
+    environment:
+      - NATS_URL=nats://nats:4222
+      - KAFKA_BOOTSTRAP=kafka:9092
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/
+    depends_on:
+      nats:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  matching:
+    build:
+      context: ./services
+      dockerfile: matching/Dockerfile
+    ports:
+      - "8002:8000"
+    environment:
+      - NATS_URL=nats://nats:4222
+      - KAFKA_BOOTSTRAP=kafka:9092
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/
+    depends_on:
+      nats:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  trip:
+    build:
+      context: ./services
+      dockerfile: trip/Dockerfile
+    ports:
+      - "8003:8000"
+    environment:
+      - NATS_URL=nats://nats:4222
+      - KAFKA_BOOTSTRAP=kafka:9092
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  payment:
+    build:
+      context: ./services
+      dockerfile: payment/Dockerfile
+    ports:
+      - "8004:8000"
+    environment:
+      - NATS_URL=nats://nats:4222
+      - KAFKA_BOOTSTRAP=kafka:9092
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/
+    depends_on:
+      kafka:
+        condition: service_healthy
+      rabbitmq-init:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  surge:
+    build:
+      context: ./services
+      dockerfile: surge/Dockerfile
+    ports:
+      - "8005:8000"
+    environment:
+      - NATS_URL=nats://nats:4222
+      - KAFKA_BOOTSTRAP=kafka:9092
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/
+    depends_on:
+      kafka:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  notification:
+    build:
+      context: ./services
+      dockerfile: notification/Dockerfile
+    ports:
+      - "8006:8000"
+    environment:
+      - NATS_URL=nats://nats:4222
+      - KAFKA_BOOTSTRAP=kafka:9092
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/
+    depends_on:
+      kafka:
+        condition: service_healthy
+      rabbitmq-init:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  gateway:
+    build:
+      context: ./services
+      dockerfile: gateway/Dockerfile
+    ports:
+      - "8007:8000"
+    environment:
+      - NATS_URL=nats://nats:4222
+      - KAFKA_BOOTSTRAP=kafka:9092
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/
+    depends_on:
+      nats:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  simulator:
+    build:
+      context: ./services
+      dockerfile: simulator/Dockerfile
+    environment:
+      - NATS_URL=nats://nats:4222
+      - KAFKA_BOOTSTRAP=kafka:9092
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/
+      - NUM_DRIVERS=20
+      - NUM_RIDERS=10
+      - TRIP_DURATION_SECONDS=30
+      - REQUEST_RATE_PER_MINUTE=6
+    depends_on:
+      location:
+        condition: service_healthy
+      matching:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+volumes:
+  kafka-data:
